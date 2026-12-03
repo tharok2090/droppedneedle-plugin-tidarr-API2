@@ -13,7 +13,7 @@ Use [Tidarr](https://github.com/cstaelen/tidarr) as an **indexer** and **downloa
 
 ## Requirements
 
-- **DroppedNeedle 2.15 or newer** (plugin API v1). Tested with 2.15.0.
+- **DroppedNeedle 3.0 or newer** (plugin API v2). Ported from the API v1 version; not yet tested against a running DroppedNeedle 3.x.
 - **Tidarr** with a Tidal account logged in. Tested with 1.2.8.
 - **A shared download folder.** Tidarr's `/shared/nzb_downloads` must be visible inside DroppedNeedle. For example:
 
