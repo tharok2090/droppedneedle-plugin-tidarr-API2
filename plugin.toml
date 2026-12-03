@@ -1,7 +1,7 @@
 [plugin]
 name = "tidarr"
-version = "1.0.0"
-api_version = 1
+version = "2.0.0"
+api_version = 2
 entrypoint = "plugin:TidarrPlugin"
 capabilities = ["indexer", "download_client"]
 display_name = "Tidarr"
