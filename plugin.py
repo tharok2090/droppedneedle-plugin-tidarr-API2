@@ -1,4 +1,4 @@
-"""Tidarr as a DroppedNeedle indexer + download client (folder mode).
+"""Tidarr as a DroppedNeedle indexer + download client (folder mode), plugin API v2.
 
 Search goes through Tidarr's Tidal API proxy (``/proxy/tidal``), which signs
 requests with the Tidal account logged in to Tidarr. Each result is one Tidal
@@ -22,18 +22,19 @@ real signatures against the protocols.
 import asyncio
 import os
 import re
+import uuid
 from pathlib import Path
 
-from infrastructure.plugins.protocols import PluginContext, PluginScoringHelper
-from models.common import ServiceStatus
-from repositories.protocols.download_client import (
+from droppedneedle_plugin import (
+    DownloadFailure,
     DownloadMaterialization,
     DownloadTaskStatus,
     EnqueueRequest,
-    MountDiagnosis,
+    IndexerResult,
+    PluginSearchResult,
+    ServiceStatus,
     TaskHandle,
 )
-from repositories.protocols.indexer import IndexerResult, PluginSearchResult
 
 # Mirror of the importer's accepted audio suffixes (same set the SABnzbd client uses).
 _AUDIO_SUFFIXES = {".flac", ".mp3", ".m4a", ".m4b", ".mp4", ".ogg", ".oga", ".opus", ".wav"}
@@ -54,15 +55,13 @@ _ACTIVE = {"queue_download", "download", "queue_processing", "processing", "no_d
 _REMOTE_ROOT = "/shared/nzb_downloads"
 _SEARCH_LIMIT = 25
 _MIN_SCORE = 0.2
-_DIAGNOSIS_SAMPLE = 3
 _NZO_PREFIX = "tidarr_nzo_"
 
 
 class TidarrPlugin:
-    def __init__(self, context: PluginContext) -> None:
+    def __init__(self, context) -> None:
         self._ctx = context
         self._log = context.logger
-        self._scoring = PluginScoringHelper()
         self._country_cache: str | None = None
 
     # --- settings ---------------------------------------------------------------
@@ -87,17 +86,9 @@ class TidarrPlugin:
 
     @property
     def _source_key(self) -> str:
-        return f"plugin:{self._ctx.plugin_name}"
+        return f"plugin:{self._ctx.name}"
 
     # --- shared -----------------------------------------------------------------
-
-    @property
-    def client_name(self) -> str:
-        return self._source_key
-
-    @property
-    def indexer_name(self) -> str:
-        return self._source_key
 
     def is_configured(self) -> bool:
         return bool(self._url)
@@ -183,7 +174,7 @@ class TidarrPlugin:
         tracks = int(album.get("numberOfTracks") or 0)
         release_year = str(album.get("releaseDate") or "")[:4]
 
-        score = self._scoring.album_match(artist_name, album_title, f"{artists} - {title}")
+        score = self._ctx.scoring.album_match(artist_name, album_title, f"{artists} - {title}")
         if not _artist_matches(artist_name, artists):
             score *= 0.6  # covers/tributes ("X performs <artist>: <album>")
         if track_count and tracks and tracks != track_count:
@@ -268,16 +259,18 @@ class TidarrPlugin:
             f'<head><meta type="title">Tidarr Album {album_id}|{nzb_quality}</meta></head>\n'
             "</nzb>\n"
         )
+        # The v2 SDK's ctx.http has no files= argument, so the multipart body is built here.
+        body, content_type = _multipart_file("name", f"{album_id}.nzb", nzb.encode(), "application/x-nzb")
         response = await self._ctx.http.post(
             f"{self._url}/api/sabnzbd/api",
             params={"mode": "addfile", "cat": "music"},
-            files={"name": (f"{album_id}.nzb", nzb.encode(), "application/x-nzb")},
-            headers=self._headers,
+            content=body,
+            headers={**self._headers, "Content-Type": content_type},
         )
         response.raise_for_status()
-        body = response.json()
-        if not body.get("status"):
-            raise RuntimeError(f"Tidarr rejected album {album_id}: {body.get('error')}")
+        result = response.json()
+        if not result.get("status"):
+            raise RuntimeError(f"Tidarr rejected album {album_id}: {result.get('error')}")
         # Tidarr answers status=true even when its Tidal album lookup failed and
         # nothing was queued, so confirm the item exists.
         if await self._find_item(album_id) is None:
@@ -287,9 +280,10 @@ class TidarrPlugin:
     async def get_status(self, handle: TaskHandle) -> DownloadTaskStatus:
         item = await self._find_item(self._album_id(handle))
         if item is None:
-            # Removed from Tidarr (by hand or by a restart losing it): fail over
-            # without an error message so the release isn't blocklisted.
-            return DownloadTaskStatus(task_id="", status="failed", matched_transfers=0)
+            # Removed from Tidarr (by hand, or lost in a Tidarr restart). "failed"
+            # would blame the release; a local fault moves on to the next result
+            # without blocklisting this one.
+            raise DownloadFailure("album is no longer in the Tidarr queue", fault="local")
         state = item.get("status")
         if state == "download":
             progress = item.get("progress") or {}
@@ -344,9 +338,7 @@ class TidarrPlugin:
             return False
         return await self._delete(album_id)
 
-    async def inspect_materialization(
-        self, handle: TaskHandle
-    ) -> DownloadMaterialization:
+    async def inspect_materialization(self, handle: TaskHandle) -> DownloadMaterialization:
         album_id = self._album_id(handle)
         item = await self._find_item(album_id)
         mount_healthy = await self.downloads_mount_healthy()
@@ -380,57 +372,6 @@ class TidarrPlugin:
         # Tidarr also rm -rf's the item folder; by now DroppedNeedle has imported
         # and removed the workspace, so only the queue record is left to drop.
         return await self._delete(album_id)
-
-    async def list_completed_files(self, handle: TaskHandle) -> list[Path]:
-        album_id = self._album_id(handle)
-        item = await self._find_item(album_id)
-        if item is None or item.get("status") in _ACTIVE:
-            return []
-        return await asyncio.to_thread(self._enumerate_audio, self._mount / album_id)
-
-    async def get_file_path(
-        self,
-        handle: TaskHandle,
-        remote_filename: str,
-        size: int | None = None,
-    ) -> Path | None:
-        files = await self.list_completed_files(handle)
-        basename = remote_filename.replace("\\", "/").rsplit("/", 1)[-1]
-        for path in files:
-            if path.name == basename:
-                return path
-        if size is not None:
-            for path in files:
-                try:
-                    if path.stat().st_size == size:
-                        return path
-                except OSError:
-                    continue
-        return None
-
-    async def diagnose_downloads_mount(self) -> MountDiagnosis:
-        try:
-            items = await self._list_items()
-        except Exception:  # noqa: BLE001 - a diagnostic must never raise
-            return MountDiagnosis(supported=True, client_downloads_dir=_REMOTE_ROOT)
-        # Only SABnzbd-queued items (string ids) download into the mount
-        finished = [
-            i for i in items
-            if i.get("status") == "finished" and isinstance(i.get("id"), str) and i["id"].isdigit()
-        ]
-        sample = finished[:_DIAGNOSIS_SAMPLE]
-        resolvable = 0
-        for item in sample:
-            if await asyncio.to_thread(_dir_has_file, self._mount / str(item["id"])):
-                resolvable += 1
-        return MountDiagnosis(
-            supported=True,
-            completed_downloads=len(finished),
-            mount_has_files=await asyncio.to_thread(_dir_has_file_deep, self._mount),
-            resolvable_downloads=resolvable,
-            sampled_downloads=len(sample),
-            client_downloads_dir=_REMOTE_ROOT,
-        )
 
     async def downloads_mount_healthy(self) -> bool:
         mount = self._mount
@@ -504,6 +445,18 @@ class TidarrPlugin:
         return out
 
 
+def _multipart_file(field: str, filename: str, data: bytes, mime: str) -> tuple[bytes, str]:
+    """A one-file multipart/form-data body and its Content-Type header."""
+    boundary = uuid.uuid4().hex
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+        f"Content-Type: {mime}\r\n\r\n"
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return head + data + tail, f"multipart/form-data; boundary={boundary}"
+
+
 def _norm(value: str) -> str:
     return " ".join(re.sub(r"[^\w]+", " ", value.casefold()).split())
 
@@ -513,29 +466,6 @@ def _artist_matches(wanted: str, artists: str) -> bool:
     ("AC/DC" ~ "AC DC", "Beyoncé" stays intact via \\w)."""
     a, b = _norm(wanted), _norm(artists)
     return bool(a) and bool(b) and (a in b or b in a)
-
-
-def _dir_has_file(folder: Path) -> bool:
-    try:
-        return folder.is_dir() and any(p.is_file() or p.is_dir() for p in folder.iterdir())
-    except OSError:
-        return False
-
-
-def _dir_has_file_deep(folder: Path) -> bool:
-    try:
-        stack = [folder]
-        seen = 0
-        while stack:
-            for entry in stack.pop().iterdir():
-                seen += 1
-                if seen > 5000 or entry.is_file():
-                    return True
-                if entry.is_dir():
-                    stack.append(entry)
-    except OSError:
-        return False
-    return False
 
 
 __all__ = ["TidarrPlugin"]
